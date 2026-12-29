@@ -1,5 +1,6 @@
 using Microsoft.EntityFrameworkCore;
 using Microsoft.Extensions.Localization;
+using Microsoft.Net.Http.Headers;
 using prject.Resources;
 
 public record CreateCategoryRequest(string Name, string Description);
@@ -10,17 +11,32 @@ public static class CategoryEndpoints
     {
         var group = app.MapGroup("/categories");
 
-        group.MapGet("/", async (AppDbContext db) =>
-            Results.Ok(await db.Categories.ToListAsync()));
+        group.MapGet("/", async (HttpContext ctx, AppDbContext db) =>
+        {
+            ctx.Response.GetTypedHeaders().CacheControl = new CacheControlHeaderValue
+            {
+                Public = true,
+                MaxAge = TimeSpan.FromSeconds(60)
+            };
+
+            return Results.Ok(await db.Categories.AsNoTracking().ToListAsync());
+        });
 
         group.MapGet("/{id:guid}", async (
             Guid id,
+            HttpContext ctx,
             AppDbContext db,
             IStringLocalizer<SharedResource> localizer) =>
         {
-            var category = await db.Categories.FindAsync(id);
+            var category = await db.Categories.AsNoTracking().FirstOrDefaultAsync(c => c.Id == id);
             if (category is null)
                 return Results.NotFound(new { message = localizer["Category_NotFound"].Value });
+
+            ctx.Response.GetTypedHeaders().CacheControl = new CacheControlHeaderValue
+            {
+                Public = true,
+                MaxAge = TimeSpan.FromSeconds(60)
+            };
 
             return Results.Ok(category);
         });

@@ -1,6 +1,8 @@
+using System.Globalization;
 using Microsoft.EntityFrameworkCore;
-using prject.Resources;
+using Microsoft.Extensions.Caching.Distributed;
 using Microsoft.Extensions.Localization;
+using prject.Resources;
 
 public record CreatePostRequest(
     Guid AuthorId,
@@ -17,24 +19,38 @@ public static class PostEndpoints
 
         group.MapGet("/", async (
             AppDbContext db,
-            IStringLocalizer<SharedResource> localizer) =>
+            IDistributedCache cache,
+            IStringLocalizer<SharedResource> localizer,
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) =>
         {
-            var posts = await db.Posts.ToListAsync();
-            var result = posts.Select(p => new
-            {
-                p.Id,
-                p.Title,
-                p.Slug,
-                p.Content,
-                p.AuthorId,
-                p.CategoryId,
-                p.CreatedAt,
-                p.UpdatedAt,
-                p.IsPublished,
-                status = p.IsPublished
-                    ? localizer["Post_StatusPublished"].Value
-                    : localizer["Post_StatusDraft"].Value
-            });
+            var logger = loggerFactory.CreateLogger("PostEndpoints");
+            var culture = CultureInfo.CurrentUICulture.Name;
+            var cacheKey = $"posts:all:{culture}";
+
+            var result = await cache.GetOrCreateAsync(
+                key: cacheKey,
+                factory: async token =>
+                {
+                    var posts = await db.Posts.AsNoTracking().ToListAsync(token);
+                    return posts.Select(p => new
+                    {
+                        p.Id,
+                        p.Title,
+                        p.Slug,
+                        p.Content,
+                        p.AuthorId,
+                        p.CategoryId,
+                        p.CreatedAt,
+                        p.UpdatedAt,
+                        p.IsPublished,
+                        status = p.IsPublished
+                            ? localizer["Post_StatusPublished"].Value
+                            : localizer["Post_StatusDraft"].Value
+                    }).ToList();
+                },
+                logger: logger,
+                ct: ct);
 
             return Results.Ok(result);
         });
@@ -42,33 +58,53 @@ public static class PostEndpoints
         group.MapGet("/{id:guid}", async (
             Guid id,
             AppDbContext db,
-            IStringLocalizer<SharedResource> localizer) =>
+            IDistributedCache cache,
+            IStringLocalizer<SharedResource> localizer,
+            ILoggerFactory loggerFactory,
+            CancellationToken ct) =>
         {
-            var post = await db.Posts.FindAsync(id);
-            if (post is null)
+            var logger = loggerFactory.CreateLogger("PostEndpoints");
+            var culture = CultureInfo.CurrentUICulture.Name;
+            var cacheKey = $"posts:id:{id}:{culture}";
+
+            var result = await cache.GetOrCreateAsync(
+                key: cacheKey,
+                factory: async token =>
+                {
+                    var post = await db.Posts.AsNoTracking().FirstOrDefaultAsync(p => p.Id == id, token);
+                    if (post is null) return null;
+
+                    return new
+                    {
+                        post.Id,
+                        post.Title,
+                        post.Slug,
+                        post.Content,
+                        post.AuthorId,
+                        post.CategoryId,
+                        post.CreatedAt,
+                        post.UpdatedAt,
+                        post.IsPublished,
+                        status = post.IsPublished
+                            ? localizer["Post_StatusPublished"].Value
+                            : localizer["Post_StatusDraft"].Value
+                    };
+                },
+                logger: logger,
+                ct: ct);
+
+            if (result is null)
                 return Results.NotFound(new { message = localizer["Post_NotFound"].Value });
 
-            return Results.Ok(new
-            {
-                post.Id,
-                post.Title,
-                post.Slug,
-                post.Content,
-                post.AuthorId,
-                post.CategoryId,
-                post.CreatedAt,
-                post.UpdatedAt,
-                post.IsPublished,
-                status = post.IsPublished
-                    ? localizer["Post_StatusPublished"].Value
-                    : localizer["Post_StatusDraft"].Value
-            });
+            return Results.Ok(result);
         });
 
         group.MapPost("/", async (
             CreatePostRequest req,
             AppDbContext db,
-            IStringLocalizer<SharedResource> localizer) =>
+            IDistributedCache cache,
+            IStringLocalizer<SharedResource> localizer,
+            CancellationToken ct) =>
         {
             if (string.IsNullOrWhiteSpace(req.Title))
                 return Results.BadRequest(new { message = localizer["Post_TitleRequired"].Value });
@@ -76,10 +112,10 @@ public static class PostEndpoints
             if (string.IsNullOrWhiteSpace(req.Content))
                 return Results.BadRequest(new { message = localizer["Post_ContentRequired"].Value });
 
-            if (!await db.Users.AnyAsync(u => u.Id == req.AuthorId))
+            if (!await db.Users.AnyAsync(u => u.Id == req.AuthorId, ct))
                 return Results.NotFound(new { message = localizer["User_NotFound"].Value });
 
-            if (!await db.Categories.AnyAsync(c => c.Id == req.CategoryId))
+            if (!await db.Categories.AnyAsync(c => c.Id == req.CategoryId, ct))
                 return Results.NotFound(new { message = localizer["Category_NotFound"].Value });
 
             var post = new Post
@@ -96,7 +132,11 @@ public static class PostEndpoints
             };
 
             db.Posts.Add(post);
-            await db.SaveChangesAsync();
+            await db.SaveChangesAsync(ct);
+
+            
+            await cache.RemoveAsync("posts:all:uk", ct);
+            await cache.RemoveAsync("posts:all:en", ct);
 
             return Results.Created($"/posts/{post.Id}", new
             {
@@ -108,15 +148,22 @@ public static class PostEndpoints
         group.MapPatch("/{id:guid}/publish", async (
             Guid id,
             AppDbContext db,
-            IStringLocalizer<SharedResource> localizer) =>
+            IDistributedCache cache,
+            IStringLocalizer<SharedResource> localizer,
+            CancellationToken ct) =>
         {
-            var post = await db.Posts.FindAsync(id);
+            var post = await db.Posts.FindAsync([id], ct);
             if (post is null)
                 return Results.NotFound(new { message = localizer["Post_NotFound"].Value });
 
             post.IsPublished = true;
             post.UpdatedAt = DateTime.UtcNow;
-            await db.SaveChangesAsync();
+            await db.SaveChangesAsync(ct);
+
+            await cache.RemoveAsync("posts:all:uk", ct);
+            await cache.RemoveAsync("posts:all:en", ct);
+            await cache.RemoveAsync($"posts:id:{id}:uk", ct);
+            await cache.RemoveAsync($"posts:id:{id}:en", ct);
 
             return Results.Ok(new
             {
@@ -128,14 +175,21 @@ public static class PostEndpoints
         group.MapDelete("/{id:guid}", async (
             Guid id,
             AppDbContext db,
-            IStringLocalizer<SharedResource> localizer) =>
+            IDistributedCache cache,
+            IStringLocalizer<SharedResource> localizer,
+            CancellationToken ct) =>
         {
-            var post = await db.Posts.FindAsync(id);
+            var post = await db.Posts.FindAsync([id], ct);
             if (post is null)
                 return Results.NotFound(new { message = localizer["Post_NotFound"].Value });
 
             db.Posts.Remove(post);
-            await db.SaveChangesAsync();
+            await db.SaveChangesAsync(ct);
+
+            await cache.RemoveAsync("posts:all:uk", ct);
+            await cache.RemoveAsync("posts:all:en", ct);
+            await cache.RemoveAsync($"posts:id:{id}:uk", ct);
+            await cache.RemoveAsync($"posts:id:{id}:en", ct);
 
             return Results.Ok(new { message = localizer["Post_Deleted"].Value });
         });
